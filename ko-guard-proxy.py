@@ -7,7 +7,7 @@ v2.2(12-09): cyr 규칙 — 한글과 인접(앞·뒤, 공백 건너뜀)한 2자
 - 사고(reasoning_content)·도구 호출은 그대로 통과.
 - 답(content)에 괄호 밖 한자·가나·키릴·태국 문자가 나오면 그 직전까지만 내보내고 상류 요청을 끊은 뒤,
   [사고 전문 + 지금까지 내보낸 답]을 assistant 메시지로 붙여 continue_final_message="content" 로 이어 쓰게 한다(온도 낮춤).
-- 같은 위치에서 반복되면 온도 0. 되돌림은 응답당 최대 MAX_RB 회(넘으면 그대로 통과).
+- 재시도 온도 스케줄: 같은 위치 1차 0.3(KG_RETRY_TEMP) → 2차 0.7 → 3차+ 1.0; 루프(E5) 롤백은 항상 1.0. 되돌림은 응답당 최대 MAX_RB 회(넘으면 그대로 통과).
 - 비스트리밍 요청은 안에서 스트리밍으로 받아 한 덩어리로 돌려준다.
 환경변수: KG_RETRY_TEMP(기본 0.3), KG_MAX_RB(기본 12)."""
 import http.server, json, os, re, sys, threading, time, urllib.request, urllib.error

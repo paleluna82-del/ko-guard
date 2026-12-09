@@ -24,7 +24,7 @@ KANA_RE = re.compile("[\u3040-\u30ff]"); CYR_RE = re.compile("[\u0400-\u04ff]")
 CYRW = re.compile("[\u0400-\u04ff]{2,}")   # v2.2: 키릴 단어(2자+) — 한글 인접 시 유출로 판정
 RU_ASK = re.compile(r"러시아어|키릴|Cyrillic|cyrillic|русск", re.I)   # 러시아어 질문엔 cyr 규칙 끔
 CYR_ON = os.environ.get("KG_CYR", "1") != "0"
-PLAN_N = int(os.environ.get("KG_PLAN", "16"))   # 글자 수(엔진은 토큰 8개) — 12-05 f2: 키릴 단어 하나(8자)로 필터 전체가 꺼져 这里 누수
+PLAN_N = int(os.environ.get("KG_PLAN", "16"))   # 글자 수(엔진은 토큰 8개) — 12-05 f2: 키릴 단어 하나(8자)로 필터 전체가 꺼져 이곳에서 누수
 BAN = os.environ.get("KG_BAN", "1") != "0"   # v3(12-05 02:25): 되돌린 영어 단어를 이어쓰기에서 suppress_tokens 로 막음(Radiance 로컬 패치 v7 필요)
 BAD = re.compile(r"[一-鿿㐀-䶿豈-﫿぀-ヿㇰ-ㇿЀ-ӿ฀-๿]")
 lock = threading.Lock()

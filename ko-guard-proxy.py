@@ -2,6 +2,7 @@
 """한국어 답 외국어 섞임 되돌림 프록시 v2(2026-12-05, v1=ko_guard_proxy.py): ko_guard_proxy2.py LISTEN_PORT UPSTREAM [LOG.jsonl]
 v2: 엔진(lang_guard)이 한자·가나·키릴을 막는 뒤에서 영어 쓰레기 단어를 되돌린다(en_bad). 단어가 끝난 뒤 판정.
   E1 한글 바로 뒤 붙은 영어(을Consumes) / E2 한글+공백 뒤 소문자 4자+ 단어(의 slightly) / E3 4자+ 단어가 한글에 바로 붙음(대소문자 무관, Such한·Similar하) / E4 영어 단어 뒤 말줄임표(자기수정 잔영, quebrada… 아니,)
+  v2.3(12-09): E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 한자 맥락의 소문자 영어 유출도 탐지(KG_EN_PUNCT=0으로 끔).
   제외: 백틱 안, 대문자 약어 6자 이하, 대화 메시지에 나온 단어, 기술 허용 목록. 도구(에이전트) 요청도 prose는 영어 필터(E1~E3)·도구 호출은 통과(KG_EN_TOOLS=0이면 도구 요청 제외). '영어/English' 언급 시 영어 규칙 끔.
 v2.2(12-09): cyr 규칙 — 한글과 인접(앞·뒤, 공백 건너뜀)한 2자+ 키릴 단어를 유출로 보고 되돌림. 제외: 코드블록·백틱, 괄호 인용, 대화 메시지에 나온 단어, INSIST번 고집, 코드·코딩 요청, 러시아어/키릴 질문. 도구 호출·reasoning은 계속 그대로 통과(KG_CYR=0이면 끔).
 - 사고(reasoning_content)·도구 호출은 그대로 통과.
@@ -15,6 +16,7 @@ PORT, UP = int(sys.argv[1]), sys.argv[2].rstrip("/")
 LOG = sys.argv[3] if len(sys.argv) > 3 else None
 RETRY_TEMP, MAX_RB = float(os.environ.get("KG_RETRY_TEMP", "0.3")), int(os.environ.get("KG_MAX_RB", "12"))
 EN_ON = os.environ.get("KG_EN", "1") != "0"
+EN_PUNCT = os.environ.get("KG_EN_PUNCT", "1") != "0"   # v2.3: E2 구두점 다리 — 닫는 괄호·마침표 뒤 소문자 영어 유출도 탐지
 EN_TOOLS = os.environ.get("KG_EN_TOOLS", "1") != "0"   # 도구(에이전트) 요청도 prose 영어 필터 적용: 기본 켬. 0이면 예전처럼 도구 요청은 영어 필터 제외
 INSIST = int(os.environ.get("KG_INSIST", "3"))
 CJK = os.environ.get("KG_CJK", "0") != "0"   # 엔진 필터 없이 쓸 때만 1
@@ -115,6 +117,10 @@ def en_bad(ctx, buf, allow, e1_only):
             j = s - 1
             while j >= 0 and text[j] in " \t": j -= 1
             if j < s - 1 and j >= 0 and HANGUL(text[j]): return s - off   # E2
+            if EN_PUNCT and 0 <= j < s - 1 and text[j] in ")]}>」』.!?…,:;":   # v2.3: E2 구두점 다리 — 닫는 구두점·괄호 건너 한자 뒤 소문자 단어(개구괄호· 따옴표·|·- 도리는 안 열음)
+                k, steps = j, 0
+                while k >= 0 and steps < 6 and text[k] in " \t)]}>」』.!?…,:;": k -= 1; steps += 1
+                if k >= 0 and HANGUL(text[k]): return s - off
     return -1
 
 

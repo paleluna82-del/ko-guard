@@ -39,7 +39,7 @@ systemd 유저 서비스 예시는 `examples/ko-guard-proxy.service` 참고.
 | 이름 | 판정 | 예 |
 |---|---|---|
 | E1 | 한글 바로 뒤 붙은 영어 | 을Consumes |
-| E2 | 한글+공백 뒤 소문자 4자+ 단어 | 의 slightly |
+| E2 | 한글+공백(또는 닫는 구두점·괄호 뒤) 소문자 4자+ 단어 | 의 slightly · 완료. streaming |
 | E3 | 4자+ 단어가 한글에 바로 붙음 | Such한 |
 | E4 | 영어 단어 뒤 말줄임표(자기수정 잔영) | quebrada… 아니, |
 | cyr | 한글 인접(앞·뒤, 공백 건너뜀) 2자+ 키릴 단어 | 저를 тоже 경계 |
@@ -65,6 +65,7 @@ systemd 유저 서비스 예시는 `examples/ko-guard-proxy.service` 참고.
 | 변수 | 기본 | 설명 |
 |---|---|---|
 | `KG_EN` | 1 | 영어 유출 규칙(E1~E4) |
+| `KG_EN_PUNCT` | 1 | E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 영어 유출 탐지 |
 | `KG_EN_TOOLS` | 1 | 도구(에이전트) 요청의 prose에도 영어 규칙 적용 |
 | `KG_CYR` | 1 | 키릴 유출 규칙(cyr) |
 | `KG_CJK` | 0 | 한자·가나·태국 차단 — 엔진(lang_guard 등)에 필터가 없을 때만 |

@@ -1,0 +1,83 @@
+# ko-guard
+
+**English TL;DR:** A single-file Python proxy that keeps local LLM servers from leaking foreign words (English tokens, Cyrillic, CJK) or repetition loops into Korean answers. It watches the streamed reply, and on a leak it cuts the stream, drops the upstream request, and has the model *rewrite* the bad segment via `continue_final_message` at low temperature — no token surgery. Tool calls and reasoning traces pass through untouched. Works with llama-server / radiance; optional hard-block mode needs `suppress_tokens` support and degrades gracefully. Tested on AMD/radiance with a quantized Qwen4-35B-A3B MoE under real agent traffic.
+
+한국어 답에 외국어 단어가 섞이는 현상(유출)과 반복 루프를 되돌리는 **단일 파일 프록시**입니다.
+
+로컬 LLM(양자화된 MoE 모델 등)이 한국어 문장 중간에 러시아어·영어 단어를 섞거나("저를 **тоже** 경계해야" gibi), 루프에 빠지는 문제가 있습니다. ko-guard는 클라이언트와 서버 사이에 서서:
+
+1. 스트리밍되는 **답(content)만** 감시합니다 — 사고(reasoning)·도구 호출(tool_calls)은 그대로 통과
+2. 유출/루프가 발견된 시점 직전까지만 내보내고 상류 요청을 끊습니다
+3. `[사고 전문 + 지금까지 내보낸 답]`을 assistant로 붙여 `continue_final_message="content"`로 **저온 이어쓰기**를 해 모델이 그 구간을 다시 쓰게 합니다 (토큰을 직접 고치는 방식이 아님)
+4. 같은 단어를 정해진 횟수 이상 고집하면 "의도한 용어"로 보고 허용합니다
+
+## 요구 사항
+
+- OpenAI 호환 `/v1/chat/completions` 서버
+- **`continue_final_message` 지원** — llama.cpp server·radiance 계열 네이티브. 그 외 백엔드는 미검증
+- `/tokenize` (llama-server 호환) — BAN 기능용
+- 선택: `suppress_tokens` 필드 지원 엔진(사용자 radiance 로컬 패치 등) — 없으면 BAN만 조용히 무력화, 롤백은 정상 동작
+- Python 3 표준 라이브러리만 사용 (의존성 없음)
+
+테스트 환경: radiance 2.6 (AMD ROCm) + Qwen4-35B-A3B IQ5R, 실 에이전트 트래픽.
+
+## 사용법
+
+```bash
+# 리슨 포트, 업스트림, 이벤트 로그
+python3 ko-guard-proxy.py 8141 http://127.0.0.1:8000 ~/.local/state/ko-guard/events.jsonl
+# 클라이언트 base_url을 http://127.0.0.1:8141/v1 으로 바꾸면 끝
+```
+
+systemd 유저 서비스 예시는 `examples/ko-guard-proxy.service` 참고.
+비스트리밍 요청은 내부적으로 스트리밍으로 받아 한 덩어리로 돌려줍니다.
+
+## 규칙 요약
+
+| 이름 | 판정 | 예 |
+|---|---|---|
+| E1 | 한글 바로 뒤 붙은 영어 | 을Consumes |
+| E2 | 한글+공백 뒤 소문자 4자+ 단어 | 의 slightly |
+| E3 | 4자+ 단어가 한글에 바로 붙음 | Such한 |
+| E4 | 영어 단어 뒤 말줄임표(자기수정 잔영) | quebrada… 아니, |
+| cyr | 한글 인접(앞·뒤, 공백 건너뜀) 2자+ 키릴 단어 | 저를 тоже 경계 |
+| E5 | 반복 루프 감지 | "다시 다시 다시…" |
+| CJK | 괄호 밖 한자·가나·태국 문자 (엔진 필터 없을 때만) | — |
+
+**오탐 방지 제외**: 백틱·코드블록 안, 괄호 인용, 대화 메시지에 이미 나온 단어, 대문자 약어(6자 이하), 코드/코딩 요청, 언어 자체를 묻는 프롬프트(예: "러시아어" 언급 시 cyr 규칙 비활성), 같은 단어 INSIST회 반복 시 허용.
+
+## 환경변수
+
+| 변수 | 기본 | 설명 |
+|---|---|---|
+| `KG_EN` | 1 | 영어 유출 규칙(E1~E4) |
+| `KG_EN_TOOLS` | 1 | 도구(에이전트) 요청의 prose에도 영어 규칙 적용 |
+| `KG_CYR` | 1 | 키릴 유출 규칙(cyr) |
+| `KG_CJK` | 0 | 한자·가나·태국 차단 — 엔진(lang_guard 등)에 필터가 없을 때만 |
+| `KG_LOOP` | 1 | 루프 감지(E5) |
+| `KG_INSIST` | 3 | 같은 단어를 이 횟수 이상 고집하면 허용 |
+| `KG_BAN` | 1 | 되돌린 단어를 이어쓰기에서 `suppress_tokens`로 차단 (엔진 지원 필요) |
+| `KG_PLAN` | 16 | 사고의 외어 계획 신호 판정 글자수 문턱 |
+| `KG_RETRY_TEMP` | 0.3 | 이어쓰기 온도 (같은 위치 반복 시 0) |
+| `KG_MAX_RB` | 12 | 응답당 최대 롤백 횟수 (초과 시 그냥 통과) |
+
+## 검증
+
+모든 롤백은 이벤트 로그(JSONL)에 남습니다:
+
+```json
+{"t0": 1796802937.57, "sec": 1.68, "stream": false, "rollbacks": 1,
+ "events": [{"pos": 222, "bad": "Привет,", "kind": "cyr", "try": 1}]}
+```
+
+`kind` ∈ {`en`, `cyr`, `cjk`, `loop`}. 유출 유도 프롬프트로 테스트해 롤백 발생과 최종 텍스트의 클린함을 확인하세요.
+
+## 한계
+
+- 한국어 출력 전용 필터입니다 (영어/other 언어 가드는 별도 규칙 필요)
+- 토큰 편집이 아니라 "재기술" 방식이라 롤백 시 레이턴시가 발생합니다 (측정: 롤백 1회 ≈ 수 초)
+- `continue_final_message` 미지원 백엔드에서는 이어쓰기 단계가 동작하지 않습니다
+
+## 라이선스
+
+MIT — `LICENSE` 참고.

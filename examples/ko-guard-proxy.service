@@ -1,0 +1,16 @@
+# ko-guard 유저 서비스 예시 (systemd --user)
+# 설치: cp examples/ko-guard-proxy.service ~/.config/systemd/user/
+#       경로(ExecStart)를 본인 환경에 맞게 수정
+#       systemctl --user daemon-reload
+#       systemctl --user enable --now ko-guard-proxy
+[Unit]
+Description=ko-guard Korean output guard proxy
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/src/ko-guard/ko-guard-proxy.py 8141 http://127.0.0.1:8000 %h/.local/state/ko-guard/events.jsonl
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,6 +1,6 @@
 # ko-guard
 
-**English TL;DR:** A single-file Python proxy that keeps local LLM servers from leaking foreign words (English tokens, Cyrillic, CJK) or repetition loops into Korean answers. It watches the streamed reply, and on a leak it cuts the stream, drops the upstream request, and has the model *rewrite* the bad segment via `continue_final_message` at low temperature — no token surgery. Tool calls and reasoning traces pass through untouched. Works with llama-server / radiance; optional hard-block mode needs `suppress_tokens` support and degrades gracefully. Tested on AMD/radiance with a quantized Qwen4-35B-A3B MoE under real agent traffic.
+**English TL;DR:** A single-file Python proxy that keeps local LLM servers from leaking foreign words (English tokens, Cyrillic, CJK) or repetition loops into Korean answers. It watches the streamed reply, and on a leak it cuts the stream, drops the upstream request, and has the model *rewrite* the bad segment via `continue_final_message` at low temperature — no token surgery. Tool calls and reasoning traces pass through untouched. Works with llama-server / radiance; optional hard-block mode needs `suppress_tokens` support and degrades gracefully. Tested on AMD/radiance with a quantized Qwen 4.0 35B-A3B MoE under real agent traffic.
 
 한국어 답에 외국어 단어가 섞이는 현상(유출)과 반복 루프를 되돌리는 **단일 파일 프록시**입니다.
 
@@ -19,7 +19,7 @@
 - 선택: `suppress_tokens` 필드 지원 엔진(사용자 radiance 로컬 패치 등) — 없으면 BAN만 조용히 무력화, 롤백은 정상 동작
 - Python 3 표준 라이브러리만 사용 (의존성 없음)
 
-테스트 환경: radiance 2.6 (AMD ROCm) + Qwen4-35B-A3B IQ5R, 실 에이전트 트래픽.
+테스트 환경: radiance 2.6 (AMD ROCm) + Qwen 4.0 35B-A3B IQ5R, 실 에이전트 트래픽.
 
 ## 사용법
 

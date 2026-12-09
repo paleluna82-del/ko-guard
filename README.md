@@ -1,8 +1,10 @@
 # ko-guard
 
-**English TL;DR:** A single-file Python proxy that keeps local LLM servers from leaking foreign words (English tokens, Cyrillic, CJK) or repetition loops into Korean answers. It watches the streamed reply, and on a leak it cuts the stream, drops the upstream request, and has the model *rewrite* the bad segment via `continue_final_message` at low temperature — no token surgery. Tool calls and reasoning traces pass through untouched. Works with llama-server / radiance; optional hard-block mode needs `suppress_tokens` support and degrades gracefully. Tested on AMD/radiance with a quantized Qwen 4.0 35B-A3B MoE under real agent traffic.
+**English TL;DR:** A single-file Python proxy that keeps local LLM servers from leaking foreign words (English tokens, Cyrillic, CJK) or repetition loops into Korean answers. It watches the streamed reply, and on a leak it cuts the stream, drops the upstream request, and has the model *rewrite* the bad segment via `continue_final_message` at low temperature — no token surgery. Tool calls and reasoning traces pass through untouched. Works with llama-server / radiance; optional hard-block mode needs `suppress_tokens` support and degrades gracefully. Targeted at Radiance serving a quantized Qwen 4.0 35B-A3B (IQ5R) MoE — validated under real agent traffic; other engine/model combinations are untested.
 
 한국어 답에 외국어 단어가 섞이는 현상(유출)과 반복 루프를 되돌리는 **단일 파일 프록시**입니다.
+
+**대상: Radiance(2.6)가 서빙하는 Qwen 4.0 35B-A3B (IQ5R) — 이 엔진+모델 조합 기준으로 집중 검증됨. 다른 엔진/모델 조합은 미검증.**
 
 로컬 LLM(양자화된 MoE 모델 등)이 한국어 문장 중간에 러시아어·영어 단어를 섞거나("저를 **тоже** 경계해야" gibi), 루프에 빠지는 문제가 있습니다. ko-guard는 클라이언트와 서버 사이에 서서:
 

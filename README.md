@@ -107,7 +107,11 @@ systemd 유저 서비스 예시는 `examples/ko-guard-proxy.service` 참고.
 - 순수 삭제(재기술 없이 잘라냄): 가장 싸지만 문장이 불결해져 일관성이 떨어진다
 - 고비트 양자화·모델 교체: 근원에서 줄이지만 VRAM/속도 비용이 있다
 
-**대안 선택 기준**: 롤백률이 늘거나 한글-typo류 불만이 커지면 규칙 추가의 한계 효용이 작아진다(허용목록 관리비만 증가) → 1순위 채팅 모델 양자화 비트 업, 2순위 유출 회피 파인튜닝/DPO를 검토한다.
+**근본 원인(2026-12 커뮤니티 검증)**: 양자화가 아니다 — BF16·FP8·GGUF 4~8bit, vLLM·SGLang·MLX, 서로 다른 GPU/CPU, 그리디 디코딩까지 같은 비율로 재현되고, 재점수에서 유출 단어가 모델 자기 분포의 2~4위에 오른다(훈련·분포 문제). [QwenLM/Qwen4#15](https://github.com/QwenLM/Qwen4/issues/15)(열림, 12-09 기준 공식 수정 없음)·HF Qwen4-35B-A3B discussion #45 참고.
+
+**커뮤니티 수정**: LPFchan Multilingual-Fix LoRA v3.2(17.7MB, `output.weight`만, Ridge 회귀로 한 번에 계산 — 학습 데이터 불필요, 차용어·코드 보존, PEFT+GGUF) + baguvics trunk adapter v1.0(rank-16, attention·GatedDeltaNet, 자기 유출 쌍 선호학습) 스택 시 langleak-bench 메인셋 유출 **48.7%→3.9%**(컨트롤 185/186). 주의: trunk는 다음 토큰 분포 8.1% 위치에서 변동(지식·수학 미검증, HumanEval+는 차이 없음), 알려진 결함(브랜드명이 답변 문자로 대체, 외국어 코드 요청) 있음. 한글 맞춤법 오류는 수정하지 못함.
+
+**대안 선택 기준**: 양자화 비트는 레버가 아님(배제됨) → 1순위 커뮤니티 LoRA 적용(Radiance 2.6는 `lora:` 설정·요청 `loras`로 PEFT 디렉터리 로드 가능), 2순위 샘플링 프리셋 A/B(모델 카드 프리셋 기준 벤치; temp 1.0/top_p 0.95 고온대는 유출이 더 많다는 보고), 공식 수정은 #15 관망.
 
 ## 라이선스
 

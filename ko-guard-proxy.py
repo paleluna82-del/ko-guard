@@ -4,6 +4,7 @@ v2: 엔진(lang_guard)이 한자·가나·키릴을 막는 뒤에서 영어 쓰�
   E1 한글 바로 뒤 붙은 영어(을Consumes) / E2 한글+공백 뒤 소문자 4자+ 단어(의 slightly) / E3 4자+ 단어가 한글에 바로 붙음(대소문자 무관, Such한·Similar하) / E4 영어 단어 뒤 말줄임표(자기수정 잔영, quebrada… 아니,)
   v2.3(12-09): E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 한자 맥락의 소문자 영어 유출도 탐지(KG_EN_PUNCT=0으로 끔).
   v2.4(12-10): arab 규칙 — 한글 인접 무관 2자+ 아랍어 단어 유출 탐지(kind=arab). 12-10 사고: 한국어 답에 아랍어 문자 혼입(기존 BAD 정규식에 아랍어권 없음). 아랍어 질문·코드 요청엔 꺼짐(KG_ARAB=0).
+  v2.8(12-10): (1) rollback budget is per kind (cjk/en/cyr/arab no longer starve each other), masking also fires when one kind is exhausted (2) CJK punctuation (U+3000-303F, ・, halfwidth punct) stripped by the masker; ideographic space becomes a normal space (3) when masking leaves nothing, emit a short Korean notice instead of an empty answer.
   v2.7(12-10): Claude review fixes — (1) mask is char-level, kind-independent, full range + NFKC (arabic/cyrillic included) (2) only user messages feed allow; char-level allow is hanja/kana only (3) mask also at stream end and before tool_calls (last-word gap) (4) content+reasoning delta: content is still filtered (5) empty masked piece no longer drops tool_calls/finish (6) cyr/arb paren depth double-count + newline reset (7) range gaps (halfwidth kana, Ext B, kangxi radicals, cyrillic supplement, arabic presentation forms) (8) code request no longer disables cyr/arb prose checks (9) other generation endpoints 403.
   v2.6(12-10): 재시도 소진 시 fail-open 수정 — 12회 되돌림 후 금지 문자를 그대로 통과시키던 구멍. 이제 CJK 마스킹(코드스팬·대화단어 예외) + 아랍어 문자 제거. 한자·가나도 대화에 이미 나온 글자는 허용(엔진 lg_user_scripts와 정합) — 盲者 인용 12연타 낭비 제거.
   v2.5(12-10): 괄호 조밀화 — 한자·가나는 괄호 안이라도 금지(괄호 스킵 제거). 12-10 스캔 실측: (国产)류 괄호 혼입이 스킵을 타고 통과. 키릴·태국은 괄호 스킵 유지(cyr_bad 인접 판독이 전담).
@@ -35,6 +36,7 @@ PLAN_N = int(os.environ.get("KG_PLAN", "16"))   # 글자 수(엔진은 토큰 8�
 BAN = os.environ.get("KG_BAN", "1") != "0"   # v3(12-05 02:25): 되돌린 영어 단어를 이어쓰기에서 suppress_tokens 로 막음(Radiance 로컬 패치 v7 필요)
 BAD = re.compile("[\u3005\u3007\u2e80-\u2eff\u2f00-\u2fdf\u3100-\u312f\u3190-\u319f\u3200-\u33ff\uff66-\uff9d\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u0400-\u052f\u2de0-\u2dff\ua640-\ua69f\u0e00-\u0e7f\U00020000-\U0003ffff\U0002f800-\U0002fa1f]")   # v2.7
 SEP = " \t\n\u00a0\u200b\u200c\u200d.,!?:;\"'"   # v2.7: separators for cyrillic adjacency (NBSP/ZWSP/punct)
+MASKP = re.compile("[\u3000-\u303f\u30fb\uff61-\uff65]")   # v2.8: CJK 문장부호(。、「」 등) — 탐지가 아니라 마스킹 단계에서 제거
 MASK_ON = os.environ.get("KG_MASK", "1") != "0"   # v2.6: 재시도 소진 후 금지문자 마스킹(끄면 구 동작=통과)
 CJKP = re.compile("[\u3005\u3007\u2e80-\u2eff\u2f00-\u2fdf\u3100-\u312f\u3190-\u319f\u3200-\u33ff\uff66-\uff9d\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff\U0002f800-\U0002fa1f]")   # v2.7: banned even inside parentheses
 ARALL = re.compile("[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]")   # v2.7
@@ -58,6 +60,9 @@ def mask_bad(sent, piece, skip):
         ch = full[i]
         if ch in skip:
             out.append(ch)
+            continue
+        if MASKP.match(ch):                      # v2.8: CJK 문장부호 제거(전각 공백은 일반 공백으로)
+            out.append(" " if ch == "\u3000" else "")
             continue
         nf = unicodedata.normalize("NFKC", ch)
         bad = is_bad_char(ch) or (nf != ch and any(is_bad_char(c) for c in nf))
@@ -264,7 +269,7 @@ def run(body, emit):
     답은 단어 경계까지만 내보내고 쓰는 중인 단어(pending)는 붙잡아 둔다 → 같은 자리에서 섞임이 반복되면 그 단어를 버리고 다시 쓴다."""
     base = dict(body); base["stream"] = True; base.setdefault("stream_options", {})["include_usage"] = True
     reasoning, sent, pending = "", "", ""          # sent: 이미 내보낸 답, pending: 붙잡아 둔 쓰는 중인 단어
-    rb, events, tries = 0, [], {}                  # tries[len(sent)]: 그 경계에서 되돌린 횟수
+    rb, events, tries, rbk, masked_any = 0, [], {}, {}, False   # v2.8: rbk = kind별 되돌림 예산, masked_any = 마스킹 발생 여부
     req = base; cont = False; tmpl = None
     msgs0 = body.get("messages") or []
     def _mwords(m):   # v2.2: 대화에 이미 나온 단어(영·키릴)는 허용 — user가 쓴 러시아어도 통과. v2.4: 아랍어 추가
@@ -317,17 +322,19 @@ def run(body, emit):
                 else: piece = echo_buf; echo_left = ""
             if piece:
                 buf = pending + piece; cpos = -1; kind = "cjk"
-                if rb < MAX_RB:
-                    k = first_bad(sent + pending, piece, cjk_allow) if CJK else -1   # 한자·가나·키릴은 엔진(lang_guard)이 판단: 프록시가 보면 엔진이 허용한 일본어·러시아어 답을 되돌림
+                if any(rbk.get(x, 0) < MAX_RB for x in ("cjk", "en", "cyr", "arab")):   # v2.8: kind별 예산
+                    k = first_bad(sent + pending, piece, cjk_allow) if (CJK and rbk.get("cjk", 0) < MAX_RB) else -1   # 한자·가나·키릴은 엔진(lang_guard)이 판단: 프록시가 보면 엔진이 허용한 일본어·러시아어 답을 되돌림
                     if k >= 0: cpos = len(pending) + k
-                    elif en_on:
+                    elif en_on and rbk.get("en", 0) < MAX_RB:
                         cpos = en_bad(sent, buf, allow, e1_only); kind = "en"
-                    if cpos < 0 and cyr_on:
+                    if cpos < 0 and cyr_on and rbk.get("cyr", 0) < MAX_RB:
                         cpos = cyr_bad(sent, buf, allow); kind = "cyr"   # v2.2: 한글 인접 키릴 단어
-                    if cpos < 0 and arb_on:
+                    if cpos < 0 and arb_on and rbk.get("arab", 0) < MAX_RB:
                         cpos = arb_bad(sent, buf, allow); kind = "arab"   # v2.4: 아랍어 단어(인접 무관)
-                if rb >= MAX_RB and MASK_ON:                  # v2.7: kind-independent char-level mask (arabic/cyrillic included)
+                if MASK_ON and (rb >= MAX_RB or any(v >= MAX_RB for v in rbk.values())):   # v2.8: 한 kind라도 예산 소진 시 마스킹
+                    _bp = piece
                     piece = mask_bad(sent + pending, piece, cjk_allow)
+                    masked_any = masked_any or len(piece) < len(_bp)
                 if cpos < 0 and LOOP_ON:
                     tail = sent[-200:] + buf
                     off = len(tail) - len(buf)
@@ -353,7 +360,7 @@ def run(body, emit):
                     else: w5 = LOOP_RE.match(buf, cpos).group(1)
                     banned |= ban_ids(w5)   # 이어쓰기에서 그 단어를 아예 못 쓰게
                 if cpos >= 0:
-                    n = tries.get(len(sent), 0); tries[len(sent)] = n + 1; rb += 1
+                    n = tries.get(len(sent), 0); tries[len(sent)] = n + 1; rb += 1; rbk[kind] = rbk.get(kind, 0) + 1
                     events.append({"pos": len(sent) + cpos, "bad": buf[cpos:cpos + 12], "kind": kind, "try": n + 1})
                     pending = (buf[:cpos] if n == 0 else "").rstrip(" \t")   # 1번째: 쓰는 중인 단어 앞부분은 살림, 2번째부터: 단어를 버리고 경계에서 다시. 끝 공백은 버림
                     cut = True; break
@@ -375,7 +382,9 @@ def run(body, emit):
                     out(pending[:b + 1], d); sent += pending[:b + 1]; pending = pending[b + 1:]
             if dl.get("tool_calls"):
                 if pending:
+                    _bp = pending
                     pend = mask_bad(sent, pending, cjk_allow) if MASK_ON else pending   # v2.7: last-word check before tool_calls
+                    masked_any = masked_any or len(pend) < len(_bp)
                     if pend: out(pend, d); sent += pend
                     pending = ""
                 dd = dict(d); c2 = dict(ch); dl2 = {k: v for k, v in dl.items() if k not in ("content", "reasoning_content", "reasoning")}
@@ -386,9 +395,15 @@ def run(body, emit):
         except Exception: pass
         if not cut:
             if pending:
+                _bp = pending
                 pend = mask_bad(sent, pending, cjk_allow) if MASK_ON else pending       # v2.7: stream ending on a banned word
+                masked_any = masked_any or len(pend) < len(_bp)
                 if pend: out(pend, tmpl or {}); sent += pend
                 pending = ""
+            if masked_any and not sent.strip() and tmpl:                # v2.8: 마스킹으로 답이 비면 사용자 안내
+                note = "(외국 문자 출력이 차단되어 표시할 내용이 없습니다)"
+                d2 = dict(tmpl); _c = dict((tmpl.get("choices") or [{}])[0]); _c["delta"] = {"content": note}; d2["choices"] = [_c]
+                emit(d2); sent = note
             if tmpl:
                 d2 = dict(tmpl); ch = dict((tmpl.get("choices") or [{}])[0]); ch["delta"] = {}; ch["finish_reason"] = finish or "stop"; d2["choices"] = [ch]
                 if usage: d2["usage"] = usage

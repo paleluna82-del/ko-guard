@@ -4,6 +4,7 @@ v2: 엔진(lang_guard)이 한자·가나·키릴을 막는 뒤에서 영어 쓰�
   E1 한글 바로 뒤 붙은 영어(을Consumes) / E2 한글+공백 뒤 소문자 4자+ 단어(의 slightly) / E3 4자+ 단어가 한글에 바로 붙음(대소문자 무관, Such한·Similar하) / E4 영어 단어 뒤 말줄임표(자기수정 잔영, quebrada… 아니,)
   v2.3(12-09): E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 한자 맥락의 소문자 영어 유출도 탐지(KG_EN_PUNCT=0으로 끔).
   v2.4(12-10): arab 규칙 — 한글 인접 무관 2자+ 아랍어 단어 유출 탐지(kind=arab). 12-10 사고: 한국어 답에 아랍어 문자 혼입(기존 BAD 정규식에 아랍어권 없음). 아랍어 질문·코드 요청엔 꺼짐(KG_ARAB=0).
+  v2.6(12-10): 재시도 소진 시 fail-open 수정 — 12회 되돌림 후 금지 문자를 그대로 통과시키던 구멍. 이제 CJK 마스킹(코드스팬·대화단어 예외) + 아랍어 문자 제거. 한자·가나도 대화에 이미 나온 글자는 허용(엔진 lg_user_scripts와 정합) — 盲者 인용 12연타 낭비 제거.
   v2.5(12-10): 괄호 조밀화 — 한자·가나는 괄호 안이라도 금지(괄호 스킵 제거). 12-10 스캔 실측: (国产)류 괄호 혼입이 스킵을 타고 통과. 키릴·태국은 괄호 스킵 유지(cyr_bad 인접 판독이 전담).
   제외: 백틱 안, 대문자 약어 6자 이하, 대화 메시지에 나온 단어, 기술 허용 목록. 도구(에이전트) 요청도 prose는 영어 필터(E1~E3)·도구 호출은 통과(KG_EN_TOOLS=0이면 도구 요청 제외). '영어/English' 언급 시 영어 규칙 끔.
 v2.2(12-09): cyr 규칙 — 한글과 인접(앞·뒤, 공백 건너뜀)한 2자+ 키릴 단어를 유출로 보고 되돌림. 제외: 코드블록·백틱, 괄호 인용, 대화 메시지에 나온 단어, INSIST번 고집, 코드·코딩 요청, 러시아어/키릴 질문. 도구 호출·reasoning은 계속 그대로 통과(KG_CYR=0이면 끔).
@@ -32,13 +33,26 @@ ARB_ON = os.environ.get("KG_ARAB", "1") != "0"
 PLAN_N = int(os.environ.get("KG_PLAN", "16"))   # 글자 수(엔진은 토큰 8개) — 12-05 f2: 키릴 단어 하나(8자)로 필터 전체가 꺼져 이곳에서 누수
 BAN = os.environ.get("KG_BAN", "1") != "0"   # v3(12-05 02:25): 되돌린 영어 단어를 이어쓰기에서 suppress_tokens 로 막음(Radiance 로컬 패치 v7 필요)
 BAD = re.compile(r"[一-鿿㐀-䶿豈-﫿぀-ヿㇰ-ㇿЀ-ӿ฀-๿]")
+MASK_ON = os.environ.get("KG_MASK", "1") != "0"   # v2.6: 재시도 소진 후 금지문자 마스킹(끄면 구 동작=통과)
 CJKP = re.compile(r"[一-鿿㐀-䶿豈-﫿぀-ヿㇰ-ㇿ]")   # v2.5: 괄호 안에도 금지(한자·가나)
+def mask_bad(sent, piece, skip):
+    """v2.6: 재시도 소진 후 최종 방어 — 금지 문자를 잘라낸다(코드스팬·대화단어 예외 유지)."""
+    cur = frozenset(skip); n = 0
+    while n < 500:
+        k = first_bad(sent, piece, cur)
+        if k < 0: return piece
+        if in_code_span(sent + piece, len(sent) + k):   # 코드 안 = 의도된 내용, 그 문자만 임시 허용
+            cur = cur | {piece[k]}; n += 1; continue
+        piece = piece[:k] + piece[k + 1:]; n += 1
+    return piece
+
+
 lock = threading.Lock()
 LOOP_RE = re.compile(r"([ -~]{2,10})\1{4,}")   # E5: ASCII 단위 5+연속 반복 + 이력 2+회 → 루프 절단
 LOOP_ON = os.environ.get("KG_LOOP", "1") != "0"
 
 
-def first_bad(sent, piece):
+def first_bad(sent, piece, skip=frozenset()):
     """piece 안에서 금지 문자의 첫 위치(없으면 -1). 괄호 깊이는 sent 부터 이어서 센다.
     v2.5: 한자·가나는 괄호 안이라도 금지 — 12-10 스캔에서 (国产)류 괄호 혼입이 스킵을 타고 통과 확인.
     키릴·태국은 괄호 스킵 유지(인접 판정 전담 규칙 존재)."""
@@ -47,7 +61,7 @@ def first_bad(sent, piece):
     for i, ch in enumerate(piece):
         if ch in "(（": depth += 1
         elif ch in ")）": depth = max(0, depth - 1)
-        elif BAD.match(ch) and (depth == 0 or CJKP.match(ch)): return i
+        elif BAD.match(ch) and (depth == 0 or CJKP.match(ch)) and ch not in skip: return i
     return -1
 
 
@@ -230,6 +244,8 @@ def run(body, emit):
         s = c if isinstance(c, str) else json.dumps(c or "", ensure_ascii=False)
         return LATW.findall(s) + CYRW.findall(s) + ARW.findall(s)
     allow = set(w.lower() for m in msgs0 for w in _mwords(m))
+    _conv = "".join(json.dumps(m.get("content") or "", ensure_ascii=False) for m in msgs0)
+    cjk_allow = frozenset(c for c in _conv if BAD.match(c))   # v2.6: 대화에 나온 한자·가나는 허용(질문 속 단어 인용)
     last_user = next((m.get("content") for m in reversed(msgs0) if m.get("role") == "user"), "") or ""
     last_u_str = last_user if isinstance(last_user, str) else json.dumps(last_user, ensure_ascii=False)
     is_code_req = bool(CODE_ASK.search(last_u_str)) or (bool(body.get("tools")) and not EN_TOOLS)
@@ -268,7 +284,7 @@ def run(body, emit):
             if piece:
                 buf = pending + piece; cpos = -1; kind = "cjk"
                 if rb < MAX_RB:
-                    k = first_bad(sent + pending, piece) if CJK else -1   # 한자·가나·키릴은 엔진(lang_guard)이 판단: 프록시가 보면 엔진이 허용한 일본어·러시아어 답을 되돌림
+                    k = first_bad(sent + pending, piece, cjk_allow) if CJK else -1   # 한자·가나·키릴은 엔진(lang_guard)이 판단: 프록시가 보면 엔진이 허용한 일본어·러시아어 답을 되돌림
                     if k >= 0: cpos = len(pending) + k
                     elif en_on:
                         cpos = en_bad(sent, buf, allow, e1_only); kind = "en"
@@ -276,6 +292,15 @@ def run(body, emit):
                         cpos = cyr_bad(sent, buf, allow); kind = "cyr"   # v2.2: 한글 인접 키릴 단어
                     if cpos < 0 and arb_on:
                         cpos = arb_bad(sent, buf, allow); kind = "arab"   # v2.4: 아랍어 단어(인접 무관)
+                if rb >= MAX_RB and MASK_ON:                  # v2.6: fail-open 차단 — 되돌림 소진 후엔 금지문자 제거
+                    if CJK: piece = mask_bad(sent + pending, piece, cjk_allow)
+                    if arb_on:
+                        k2 = arb_bad(sent + pending, piece, allow)
+                        n2 = 0
+                        while k2 >= 0 and n2 < 500:
+                            piece = piece[:k2] + piece[k2 + 1:]; n2 += 1
+                            k2 = arb_bad(sent + pending, piece, allow)
+                    if not piece: continue
                 if cpos < 0 and LOOP_ON and rb < MAX_RB:
                     tail = sent[-200:] + buf
                     off = len(tail) - len(buf)

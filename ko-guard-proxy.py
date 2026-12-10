@@ -4,6 +4,7 @@ v2: 엔진(lang_guard)이 한자·가나·키릴을 막는 뒤에서 영어 쓰�
   E1 한글 바로 뒤 붙은 영어(을Consumes) / E2 한글+공백 뒤 소문자 4자+ 단어(의 slightly) / E3 4자+ 단어가 한글에 바로 붙음(대소문자 무관, Such한·Similar하) / E4 영어 단어 뒤 말줄임표(자기수정 잔영, quebrada… 아니,)
   v2.3(12-09): E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 한자 맥락의 소문자 영어 유출도 탐지(KG_EN_PUNCT=0으로 끔).
   v2.4(12-10): arab 규칙 — 한글 인접 무관 2자+ 아랍어 단어 유출 탐지(kind=arab). 12-10 사고: 한국어 답에 아랍어 문자 혼입(기존 BAD 정규식에 아랍어권 없음). 아랍어 질문·코드 요청엔 꺼짐(KG_ARAB=0).
+  v2.8b(12-10): 빈 답 안내 조건에 되돌림(rb>0) 포함 — 마스킹이 아니라 재시도로 답이 비어도 안내.
   v2.8(12-10): (1) rollback budget is per kind (cjk/en/cyr/arab no longer starve each other), masking also fires when one kind is exhausted (2) CJK punctuation (U+3000-303F, ・, halfwidth punct) stripped by the masker; ideographic space becomes a normal space (3) when masking leaves nothing, emit a short Korean notice instead of an empty answer.
   v2.7(12-10): Claude review fixes — (1) mask is char-level, kind-independent, full range + NFKC (arabic/cyrillic included) (2) only user messages feed allow; char-level allow is hanja/kana only (3) mask also at stream end and before tool_calls (last-word gap) (4) content+reasoning delta: content is still filtered (5) empty masked piece no longer drops tool_calls/finish (6) cyr/arb paren depth double-count + newline reset (7) range gaps (halfwidth kana, Ext B, kangxi radicals, cyrillic supplement, arabic presentation forms) (8) code request no longer disables cyr/arb prose checks (9) other generation endpoints 403.
   v2.6(12-10): 재시도 소진 시 fail-open 수정 — 12회 되돌림 후 금지 문자를 그대로 통과시키던 구멍. 이제 CJK 마스킹(코드스팬·대화단어 예외) + 아랍어 문자 제거. 한자·가나도 대화에 이미 나온 글자는 허용(엔진 lg_user_scripts와 정합) — 盲者 인용 12연타 낭비 제거.
@@ -400,7 +401,7 @@ def run(body, emit):
                 masked_any = masked_any or len(pend) < len(_bp)
                 if pend: out(pend, tmpl or {}); sent += pend
                 pending = ""
-            if masked_any and not sent.strip() and tmpl:                # v2.8: 마스킹으로 답이 비면 사용자 안내
+            if (masked_any or rb) and not sent.strip() and tmpl:        # v2.8b: 마스킹 또는 되돌림으로 답이 비면 안내
                 note = "(외국 문자 출력이 차단되어 표시할 내용이 없습니다)"
                 d2 = dict(tmpl); _c = dict((tmpl.get("choices") or [{}])[0]); _c["delta"] = {"content": note}; d2["choices"] = [_c]
                 emit(d2); sent = note

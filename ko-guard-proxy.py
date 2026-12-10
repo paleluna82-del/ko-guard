@@ -3,6 +3,7 @@
 v2: 엔진(lang_guard)이 한자·가나·키릴을 막는 뒤에서 영어 쓰레기 단어를 되돌린다(en_bad). 단어가 끝난 뒤 판정.
   E1 한글 바로 뒤 붙은 영어(을Consumes) / E2 한글+공백 뒤 소문자 4자+ 단어(의 slightly) / E3 4자+ 단어가 한글에 바로 붙음(대소문자 무관, Such한·Similar하) / E4 영어 단어 뒤 말줄임표(자기수정 잔영, quebrada… 아니,)
   v2.3(12-09): E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 한자 맥락의 소문자 영어 유출도 탐지(KG_EN_PUNCT=0으로 끔).
+  v2.4(12-10): arab 규칙 — 한글 인접 무관 2자+ 아랍어 단어 유출 탐지(kind=arab). 12-10 사고: 한국어 답에 아랍어 문자 혼입(기존 BAD 정규식에 아랍어권 없음). 아랍어 질문·코드 요청엔 꺼짐(KG_ARAB=0).
   제외: 백틱 안, 대문자 약어 6자 이하, 대화 메시지에 나온 단어, 기술 허용 목록. 도구(에이전트) 요청도 prose는 영어 필터(E1~E3)·도구 호출은 통과(KG_EN_TOOLS=0이면 도구 요청 제외). '영어/English' 언급 시 영어 규칙 끔.
 v2.2(12-09): cyr 규칙 — 한글과 인접(앞·뒤, 공백 건너뜀)한 2자+ 키릴 단어를 유출로 보고 되돌림. 제외: 코드블록·백틱, 괄호 인용, 대화 메시지에 나온 단어, INSIST번 고집, 코드·코딩 요청, 러시아어/키릴 질문. 도구 호출·reasoning은 계속 그대로 통과(KG_CYR=0이면 끔).
 - 사고(reasoning_content)·도구 호출은 그대로 통과.
@@ -24,6 +25,9 @@ KANA_RE = re.compile("[\u3040-\u30ff]"); CYR_RE = re.compile("[\u0400-\u04ff]")
 CYRW = re.compile("[\u0400-\u04ff]{2,}")   # v2.2: 키릴 단어(2자+) — 한글 인접 시 유출로 판정
 RU_ASK = re.compile(r"러시아어|키릴|Cyrillic|cyrillic|русск", re.I)   # 러시아어 질문엔 cyr 규칙 끔
 CYR_ON = os.environ.get("KG_CYR", "1") != "0"
+ARW = re.compile("[\u0600-\u06FF]{2,}")   # v2.4: 아랍어 단어(2자+)
+AR_ASK = re.compile(r"아랍어|아랍 문자|Arabic|arabic|عرب", re.I)   # v2.4: 아랍어 질문엔 arab 규칙 끔
+ARB_ON = os.environ.get("KG_ARAB", "1") != "0"
 PLAN_N = int(os.environ.get("KG_PLAN", "16"))   # 글자 수(엔진은 토큰 8개) — 12-05 f2: 키릴 단어 하나(8자)로 필터 전체가 꺼져 이곳에서 누수
 BAN = os.environ.get("KG_BAN", "1") != "0"   # v3(12-05 02:25): 되돌린 영어 단어를 이어쓰기에서 suppress_tokens 로 막음(Radiance 로컬 패치 v7 필요)
 BAD = re.compile(r"[一-鿿㐀-䶿豈-﫿぀-ヿㇰ-ㇿЀ-ӿ฀-๿]")
@@ -156,6 +160,33 @@ def cyr_bad(ctx, buf, allow):
     return -1
 
 
+def arb_bad(ctx, buf, allow):
+    """v2.4: 아랍어 문자 혼입 탐지. cyr와 달리 한글 인접 요건 없음 — 한국어 답의 독립 아랍어는 사실상 전부 혼입.
+    코드블록·백틱·괄호 인용·user 메시지에 나온 단어는 통과. 없으면 -1."""
+    text = ctx + buf; off = len(ctx)
+    start = max(0, off - 64)
+    depth = 0
+    for ch in text[:start]:
+        if ch in "(（": depth += 1
+        elif ch in ")）": depth = max(0, depth - 1)
+    i = 0
+    for m in ARW.finditer(text, start):
+        s, e = m.span()
+        while i < s:                                   # 단어 시작까지 괄호 깊이 갱신
+            c = text[i]
+            if c in "(\uff08": depth += 1
+            elif c in ")\uff09": depth = max(0, depth - 1)
+            i += 1
+        if e <= off or s < off: continue
+        if e == len(text): break                                   # 단어가 아직 안 끝남
+        if depth > 0: continue                                     # 괄호 안 = 의도된 인용
+        if in_code_span(text, s): continue                         # 코드블록·백틱 안
+        w = m.group()
+        if w.lower() in allow: continue                            # user 메시지에 이미 나온 단어
+        return s - off
+    return -1
+
+
 _tok_cache = {}
 
 
@@ -190,16 +221,17 @@ def run(body, emit):
     rb, events, tries = 0, [], {}                  # tries[len(sent)]: 그 경계에서 되돌린 횟수
     req = base; cont = False; tmpl = None
     msgs0 = body.get("messages") or []
-    def _mwords(m):   # v2.2: 대화에 이미 나온 단어(영·키릴)는 허용 — user가 쓴 러시아어도 통과
+    def _mwords(m):   # v2.2: 대화에 이미 나온 단어(영·키릴)는 허용 — user가 쓴 러시아어도 통과. v2.4: 아랍어 추가
         c = m.get("content")
         s = c if isinstance(c, str) else json.dumps(c or "", ensure_ascii=False)
-        return LATW.findall(s) + CYRW.findall(s)
+        return LATW.findall(s) + CYRW.findall(s) + ARW.findall(s)
     allow = set(w.lower() for m in msgs0 for w in _mwords(m))
     last_user = next((m.get("content") for m in reversed(msgs0) if m.get("role") == "user"), "") or ""
     last_u_str = last_user if isinstance(last_user, str) else json.dumps(last_user, ensure_ascii=False)
     is_code_req = bool(CODE_ASK.search(last_u_str)) or (bool(body.get("tools")) and not EN_TOOLS)
     en_on = EN_ON and not EN_ASK.search(last_u_str) and not is_code_req
     cyr_on = CYR_ON and not RU_ASK.search(last_u_str) and not is_code_req   # v2.2: 코드 요청·러시아어 질문엔 끔
+    arb_on = ARB_ON and not AR_ASK.search(last_u_str) and not is_code_req   # v2.4: 코드 요청·아랍어 질문엔 끔
     e1_only = bool(body.get("tools")); insist = {}; banned = set(body.get("suppress_tokens") or [])
     def out(text, d_tmpl):
         if not text: return
@@ -238,6 +270,8 @@ def run(body, emit):
                         cpos = en_bad(sent, buf, allow, e1_only); kind = "en"
                     if cpos < 0 and cyr_on:
                         cpos = cyr_bad(sent, buf, allow); kind = "cyr"   # v2.2: 한글 인접 키릴 단어
+                    if cpos < 0 and arb_on:
+                        cpos = arb_bad(sent, buf, allow); kind = "arab"   # v2.4: 아랍어 단어(인접 무관)
                 if cpos < 0 and LOOP_ON and rb < MAX_RB:
                     tail = sent[-200:] + buf
                     off = len(tail) - len(buf)

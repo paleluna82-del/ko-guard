@@ -4,6 +4,7 @@ v2: 엔진(lang_guard)이 한자·가나·키릴을 막는 뒤에서 영어 쓰�
   E1 한글 바로 뒤 붙은 영어(을Consumes) / E2 한글+공백 뒤 소문자 4자+ 단어(의 slightly) / E3 4자+ 단어가 한글에 바로 붙음(대소문자 무관, Such한·Similar하) / E4 영어 단어 뒤 말줄임표(자기수정 잔영, quebrada… 아니,)
   v2.3(12-09): E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 한자 맥락의 소문자 영어 유출도 탐지(KG_EN_PUNCT=0으로 끔).
   v2.4(12-10): arab 규칙 — 한글 인접 무관 2자+ 아랍어 단어 유출 탐지(kind=arab). 12-10 사고: 한국어 답에 아랍어 문자 혼입(기존 BAD 정규식에 아랍어권 없음). 아랍어 질문·코드 요청엔 꺼짐(KG_ARAB=0).
+  v2.7(12-10): Claude review fixes — (1) mask is char-level, kind-independent, full range + NFKC (arabic/cyrillic included) (2) only user messages feed allow; char-level allow is hanja/kana only (3) mask also at stream end and before tool_calls (last-word gap) (4) content+reasoning delta: content is still filtered (5) empty masked piece no longer drops tool_calls/finish (6) cyr/arb paren depth double-count + newline reset (7) range gaps (halfwidth kana, Ext B, kangxi radicals, cyrillic supplement, arabic presentation forms) (8) code request no longer disables cyr/arb prose checks (9) other generation endpoints 403.
   v2.6(12-10): 재시도 소진 시 fail-open 수정 — 12회 되돌림 후 금지 문자를 그대로 통과시키던 구멍. 이제 CJK 마스킹(코드스팬·대화단어 예외) + 아랍어 문자 제거. 한자·가나도 대화에 이미 나온 글자는 허용(엔진 lg_user_scripts와 정합) — 盲者 인용 12연타 낭비 제거.
   v2.5(12-10): 괄호 조밀화 — 한자·가나는 괄호 안이라도 금지(괄호 스킵 제거). 12-10 스캔 실측: (国产)류 괄호 혼입이 스킵을 타고 통과. 키릴·태국은 괄호 스킵 유지(cyr_bad 인접 판독이 전담).
   제외: 백틱 안, 대문자 약어 6자 이하, 대화 메시지에 나온 단어, 기술 허용 목록. 도구(에이전트) 요청도 prose는 영어 필터(E1~E3)·도구 호출은 통과(KG_EN_TOOLS=0이면 도구 요청 제외). '영어/English' 언급 시 영어 규칙 끔.
@@ -14,7 +15,7 @@ v2.2(12-09): cyr 규칙 — 한글과 인접(앞·뒤, 공백 건너뜀)한 2자
 - 재시도 온도 스케줄: 같은 위치 1차 0.3(KG_RETRY_TEMP) → 2차 0.7 → 3차+ 1.0; 루프(E5) 롤백은 항상 1.0. 되돌림은 응답당 최대 MAX_RB 회(넘으면 그대로 통과).
 - 비스트리밍 요청은 안에서 스트리밍으로 받아 한 덩어리로 돌려준다.
 환경변수: KG_RETRY_TEMP(기본 0.3), KG_MAX_RB(기본 12)."""
-import http.server, json, os, re, sys, threading, time, urllib.request, urllib.error
+import http.server, json, os, re, sys, threading, time, unicodedata, urllib.request, urllib.error
 PORT, UP = int(sys.argv[1]), sys.argv[2].rstrip("/")
 LOG = sys.argv[3] if len(sys.argv) > 3 else None
 RETRY_TEMP, MAX_RB = float(os.environ.get("KG_RETRY_TEMP", "0.3")), int(os.environ.get("KG_MAX_RB", "12"))
@@ -24,27 +25,46 @@ EN_TOOLS = os.environ.get("KG_EN_TOOLS", "1") != "0"   # 도구(에이전트) �
 INSIST = int(os.environ.get("KG_INSIST", "3"))
 CJK = os.environ.get("KG_CJK", "0") != "0"   # 엔진 필터 없이 쓸 때만 1
 KANA_RE = re.compile("[\u3040-\u30ff]"); CYR_RE = re.compile("[\u0400-\u04ff]")
-CYRW = re.compile("[\u0400-\u04ff]{2,}")   # v2.2: 키릴 단어(2자+) — 한글 인접 시 유출로 판정
+CYRW = re.compile("[\u0400-\u052f]{2,}")   # v2.2: 키릴 단어(2자+) — 한글 인접 시 유출로 판정
 RU_ASK = re.compile(r"러시아어|키릴|Cyrillic|cyrillic|русск", re.I)   # 러시아어 질문엔 cyr 규칙 끔
 CYR_ON = os.environ.get("KG_CYR", "1") != "0"
-ARW = re.compile("[\u0600-\u06FF]{2,}")   # v2.4: 아랍어 단어(2자+)
+ARW = re.compile("[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]{2,}")   # v2.4: 아랍어 단어(2자+)
 AR_ASK = re.compile(r"아랍어|아랍 문자|Arabic|arabic|عرب", re.I)   # v2.4: 아랍어 질문엔 arab 규칙 끔
 ARB_ON = os.environ.get("KG_ARAB", "1") != "0"
 PLAN_N = int(os.environ.get("KG_PLAN", "16"))   # 글자 수(엔진은 토큰 8개) — 12-05 f2: 키릴 단어 하나(8자)로 필터 전체가 꺼져 이곳에서 누수
 BAN = os.environ.get("KG_BAN", "1") != "0"   # v3(12-05 02:25): 되돌린 영어 단어를 이어쓰기에서 suppress_tokens 로 막음(Radiance 로컬 패치 v7 필요)
-BAD = re.compile(r"[一-鿿㐀-䶿豈-﫿぀-ヿㇰ-ㇿЀ-ӿ฀-๿]")
+BAD = re.compile("[\u3005\u3007\u2e80-\u2eff\u2f00-\u2fdf\u3100-\u312f\u3190-\u319f\u3200-\u33ff\uff66-\uff9d\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u0400-\u052f\u2de0-\u2dff\ua640-\ua69f\u0e00-\u0e7f\U00020000-\U0003ffff\U0002f800-\U0002fa1f]")   # v2.7
+SEP = " \t\n\u00a0\u200b\u200c\u200d.,!?:;\"'"   # v2.7: separators for cyrillic adjacency (NBSP/ZWSP/punct)
 MASK_ON = os.environ.get("KG_MASK", "1") != "0"   # v2.6: 재시도 소진 후 금지문자 마스킹(끄면 구 동작=통과)
-CJKP = re.compile(r"[一-鿿㐀-䶿豈-﫿぀-ヿㇰ-ㇿ]")   # v2.5: 괄호 안에도 금지(한자·가나)
+CJKP = re.compile("[\u3005\u3007\u2e80-\u2eff\u2f00-\u2fdf\u3100-\u312f\u3190-\u319f\u3200-\u33ff\uff66-\uff9d\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff\U0002f800-\U0002fa1f]")   # v2.7: banned even inside parentheses
+ARALL = re.compile("[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]")   # v2.7
+
+
+def is_bad_char(ch):
+    """v2.7: banned-char test — BAD (han/kana/cyr/thai/ext) + all arabic + compat/astral."""
+    if BAD.match(ch) or ARALL.match(ch):
+        return True
+    o = ord(ch)
+    return 0xf900 <= o <= 0xfaff or 0x20000 <= o <= 0x3ffff or 0x2f800 <= o <= 0x2fa1f
+
+
 def mask_bad(sent, piece, skip):
-    """v2.6: 재시도 소진 후 최종 방어 — 금지 문자를 잘라낸다(코드스팬·대화단어 예외 유지)."""
-    cur = frozenset(skip); n = 0
-    while n < 500:
-        k = first_bad(sent, piece, cur)
-        if k < 0: return piece
-        if in_code_span(sent + piece, len(sent) + k):   # 코드 안 = 의도된 내용, 그 문자만 임시 허용
-            cur = cur | {piece[k]}; n += 1; continue
-        piece = piece[:k] + piece[k + 1:]; n += 1
-    return piece
+    """v2.7: last line of defence — remove banned chars one by one (NFKC catches halfwidth/compat forms).
+    Inside a code span a char survives only if the conversation already used it (skip)."""
+    full = sent + piece
+    base = len(sent)
+    out = []
+    for i in range(base, len(full)):
+        ch = full[i]
+        if ch in skip:
+            out.append(ch)
+            continue
+        nf = unicodedata.normalize("NFKC", ch)
+        bad = is_bad_char(ch) or (nf != ch and any(is_bad_char(c) for c in nf))
+        if bad:   # v2.7b: 코드스팬이라도 제거 — 대화 단어(skip)만 보호(리뷰 #12)
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
 lock = threading.Lock()
@@ -56,11 +76,15 @@ def first_bad(sent, piece, skip=frozenset()):
     """piece 안에서 금지 문자의 첫 위치(없으면 -1). 괄호 깊이는 sent 부터 이어서 센다.
     v2.5: 한자·가나는 괄호 안이라도 금지 — 12-10 스캔에서 (国产)류 괄호 혼입이 스킵을 타고 통과 확인.
     키릴·태국은 괄호 스킵 유지(인접 판정 전담 규칙 존재)."""
-    depth = sum(1 for ch in sent if ch in "(（") - sum(1 for ch in sent if ch in ")）")
-    depth = max(0, depth)
+    depth = 0
+    for ch in sent:                      # v2.7: newline resets the paren depth (unclosed "(" must not exempt the rest)
+        if ch in "(（": depth += 1
+        elif ch in ")）": depth = max(0, depth - 1)
+        elif ch == "\n": depth = 0
     for i, ch in enumerate(piece):
         if ch in "(（": depth += 1
         elif ch in ")）": depth = max(0, depth - 1)
+        elif ch == "\n": depth = 0
         elif BAD.match(ch) and (depth == 0 or CJKP.match(ch)) and ch not in skip: return i
     return -1
 
@@ -155,20 +179,22 @@ def cyr_bad(ctx, buf, allow):
     for ch in text[:start]:
         if ch in "(（": depth += 1
         elif ch in ")）": depth = max(0, depth - 1)
-    i = 0
+        elif ch == "\n": depth = 0
+    i = start
     for m in CYRW.finditer(text, start):
         s, e = m.span()
         while i < s:                                   # 단어 시작까지 괄호 깊이 갱신
             c = text[i]
             if c in "(（": depth += 1
             elif c in ")）": depth = max(0, depth - 1)
+            elif c == "\n": depth = 0
             i += 1
         if e <= off or s < off: continue
         if e == len(text): break                                   # 단어가 아직 안 끝남
         j = s - 1
-        while j >= 0 and text[j] in " \t": j -= 1
+        while j >= 0 and text[j] in SEP: j -= 1
         k = e
-        while k < len(text) and text[k] in " \t": k += 1
+        while k < len(text) and text[k] in SEP: k += 1
         if not ((j >= 0 and HANGUL(text[j])) or (k < len(text) and HANGUL(text[k]))): continue   # 한글 인접만
         if depth > 0: continue                                     # 괄호 안 = 의도된 인용
         if in_code_span(text, s): continue                         # 코드블록·백틱 안
@@ -187,13 +213,15 @@ def arb_bad(ctx, buf, allow):
     for ch in text[:start]:
         if ch in "(（": depth += 1
         elif ch in ")）": depth = max(0, depth - 1)
-    i = 0
+        elif ch == "\n": depth = 0
+    i = start
     for m in ARW.finditer(text, start):
         s, e = m.span()
         while i < s:                                   # 단어 시작까지 괄호 깊이 갱신
             c = text[i]
             if c in "(\uff08": depth += 1
             elif c in ")\uff09": depth = max(0, depth - 1)
+            elif c == "\n": depth = 0
             i += 1
         if e <= off or s < off: continue
         if e == len(text): break                                   # 단어가 아직 안 끝남
@@ -243,15 +271,16 @@ def run(body, emit):
         c = m.get("content")
         s = c if isinstance(c, str) else json.dumps(c or "", ensure_ascii=False)
         return LATW.findall(s) + CYRW.findall(s) + ARW.findall(s)
-    allow = set(w.lower() for m in msgs0 for w in _mwords(m))
-    _conv = "".join(json.dumps(m.get("content") or "", ensure_ascii=False) for m in msgs0)
-    cjk_allow = frozenset(c for c in _conv if BAD.match(c))   # v2.6: 대화에 나온 한자·가나는 허용(질문 속 단어 인용)
+    _umsgs = [m for m in msgs0 if m.get("role") == "user"]        # v2.7: user messages only (system/tool/prior answers must not poison allow)
+    allow = set(w.lower() for m in _umsgs for w in _mwords(m))
+    _conv = "".join(json.dumps(m.get("content") or "", ensure_ascii=False) for m in _umsgs)
+    cjk_allow = frozenset(c for c in _conv if CJKP.match(c))      # v2.7: char-level allow is hanja/kana only   # v2.6: 대화에 나온 한자·가나는 허용(질문 속 단어 인용)
     last_user = next((m.get("content") for m in reversed(msgs0) if m.get("role") == "user"), "") or ""
     last_u_str = last_user if isinstance(last_user, str) else json.dumps(last_user, ensure_ascii=False)
     is_code_req = bool(CODE_ASK.search(last_u_str)) or (bool(body.get("tools")) and not EN_TOOLS)
     en_on = EN_ON and not EN_ASK.search(last_u_str) and not is_code_req
-    cyr_on = CYR_ON and not RU_ASK.search(last_u_str) and not is_code_req   # v2.2: 코드 요청·러시아어 질문엔 끔
-    arb_on = ARB_ON and not AR_ASK.search(last_u_str) and not is_code_req   # v2.4: 코드 요청·아랍어 질문엔 끔
+    cyr_on = CYR_ON and not RU_ASK.search(last_u_str)   # v2.7: code requests keep prose checks (in_code_span covers code)   # v2.2: 코드 요청·러시아어 질문엔 끔
+    arb_on = ARB_ON and not AR_ASK.search(last_u_str)   # v2.7   # v2.4: 코드 요청·아랍어 질문엔 끔
     e1_only = bool(body.get("tools")); insist = {}; banned = set(body.get("suppress_tokens") or [])
     def out(text, d_tmpl):
         if not text: return
@@ -272,7 +301,12 @@ def run(body, emit):
             ch = chs[0]; dl = ch.get("delta") or {}
             rc = dl.get("reasoning_content") or dl.get("reasoning") or ""
             if rc and not cont:
-                reasoning += rc; emit(d); continue                  # 사고는 그대로 통과
+                reasoning += rc
+                if dl.get("content") is None:                       # v2.7: reasoning-only delta passes; with content, content is filtered below
+                    emit(d); continue
+                d_emit = dict(d); c_emit = dict(ch)
+                c_emit["delta"] = {k: v for k, v in dl.items() if k != "content"}
+                d_emit["choices"] = [c_emit]; emit(d_emit)
             piece = dl.get("content") or ""
             if echo_left and piece:                                 # 이어 쓰기 응답의 앞부분 반복 잘라 내기
                 echo_buf += piece
@@ -292,16 +326,9 @@ def run(body, emit):
                         cpos = cyr_bad(sent, buf, allow); kind = "cyr"   # v2.2: 한글 인접 키릴 단어
                     if cpos < 0 and arb_on:
                         cpos = arb_bad(sent, buf, allow); kind = "arab"   # v2.4: 아랍어 단어(인접 무관)
-                if rb >= MAX_RB and MASK_ON:                  # v2.6: fail-open 차단 — 되돌림 소진 후엔 금지문자 제거
-                    if CJK: piece = mask_bad(sent + pending, piece, cjk_allow)
-                    if arb_on:
-                        k2 = arb_bad(sent + pending, piece, allow)
-                        n2 = 0
-                        while k2 >= 0 and n2 < 500:
-                            piece = piece[:k2] + piece[k2 + 1:]; n2 += 1
-                            k2 = arb_bad(sent + pending, piece, allow)
-                    if not piece: continue
-                if cpos < 0 and LOOP_ON and rb < MAX_RB:
+                if rb >= MAX_RB and MASK_ON:                  # v2.7: kind-independent char-level mask (arabic/cyrillic included)
+                    piece = mask_bad(sent + pending, piece, cjk_allow)
+                if cpos < 0 and LOOP_ON:
                     tail = sent[-200:] + buf
                     off = len(tail) - len(buf)
                     m5 = LOOP_RE.search(tail)
@@ -347,7 +374,10 @@ def run(body, emit):
                 if b >= 0:
                     out(pending[:b + 1], d); sent += pending[:b + 1]; pending = pending[b + 1:]
             if dl.get("tool_calls"):
-                if pending: out(pending, d); sent += pending; pending = ""
+                if pending:
+                    pend = mask_bad(sent, pending, cjk_allow) if MASK_ON else pending   # v2.7: last-word check before tool_calls
+                    if pend: out(pend, d); sent += pend
+                    pending = ""
                 dd = dict(d); c2 = dict(ch); dl2 = {k: v for k, v in dl.items() if k not in ("content", "reasoning_content", "reasoning")}
                 c2["delta"] = dl2; dd["choices"] = [c2]; emit(dd)
             fr = ch.get("finish_reason")
@@ -355,7 +385,10 @@ def run(body, emit):
         try: r.close()
         except Exception: pass
         if not cut:
-            if pending: out(pending, tmpl or {}); sent += pending; pending = ""
+            if pending:
+                pend = mask_bad(sent, pending, cjk_allow) if MASK_ON else pending       # v2.7: stream ending on a banned word
+                if pend: out(pend, tmpl or {}); sent += pend
+                pending = ""
             if tmpl:
                 d2 = dict(tmpl); ch = dict((tmpl.get("choices") or [{}])[0]); ch["delta"] = {}; ch["finish_reason"] = finish or "stop"; d2["choices"] = [ch]
                 if usage: d2["usage"] = usage
@@ -386,7 +419,10 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        if not self.path.startswith("/v1/chat/completions"): return self._plain("POST", data)
+        if not self.path.startswith("/v1/chat/completions"):
+            if re.search(r"/completions?$|/responses$|/completion$", self.path.split("?")[0]):   # v2.7: bypass paths
+                self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers(); return
+            return self._plain("POST", data)
         body = json.loads(data); stream = bool(body.get("stream")); t0 = time.time()
         try:
             if stream:

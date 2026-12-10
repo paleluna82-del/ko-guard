@@ -4,6 +4,7 @@ v2: 엔진(lang_guard)이 한자·가나·키릴을 막는 뒤에서 영어 쓰�
   E1 한글 바로 뒤 붙은 영어(을Consumes) / E2 한글+공백 뒤 소문자 4자+ 단어(의 slightly) / E3 4자+ 단어가 한글에 바로 붙음(대소문자 무관, Such한·Similar하) / E4 영어 단어 뒤 말줄임표(자기수정 잔영, quebrada… 아니,)
   v2.3(12-09): E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 한자 맥락의 소문자 영어 유출도 탐지(KG_EN_PUNCT=0으로 끔).
   v2.4(12-10): arab 규칙 — 한글 인접 무관 2자+ 아랍어 단어 유출 탐지(kind=arab). 12-10 사고: 한국어 답에 아랍어 문자 혼입(기존 BAD 정규식에 아랍어권 없음). 아랍어 질문·코드 요청엔 꺼짐(KG_ARAB=0).
+  v2.9(12-10): (1) fenced block exemption is per line — only code-like lines are exempt, so wrapping prose in a fence is no longer a bypass (mask and detection share this test) (2) KG_FIM=1 lets /v1/completions through unfiltered for FIM clients (default 403).
   v2.8b(12-10): 빈 답 안내 조건에 되돌림(rb>0) 포함 — 마스킹이 아니라 재시도로 답이 비어도 안내.
   v2.8(12-10): (1) rollback budget is per kind (cjk/en/cyr/arab no longer starve each other), masking also fires when one kind is exhausted (2) CJK punctuation (U+3000-303F, ・, halfwidth punct) stripped by the masker; ideographic space becomes a normal space (3) when masking leaves nothing, emit a short Korean notice instead of an empty answer.
   v2.7(12-10): Claude review fixes — (1) mask is char-level, kind-independent, full range + NFKC (arabic/cyrillic included) (2) only user messages feed allow; char-level allow is hanja/kana only (3) mask also at stream end and before tool_calls (last-word gap) (4) content+reasoning delta: content is still filtered (5) empty masked piece no longer drops tool_calls/finish (6) cyr/arb paren depth double-count + newline reset (7) range gaps (halfwidth kana, Ext B, kangxi radicals, cyrillic supplement, arabic presentation forms) (8) code request no longer disables cyr/arb prose checks (9) other generation endpoints 403.
@@ -67,7 +68,7 @@ def mask_bad(sent, piece, skip):
             continue
         nf = unicodedata.normalize("NFKC", ch)
         bad = is_bad_char(ch) or (nf != ch and any(is_bad_char(c) for c in nf))
-        if bad:   # v2.7b: 코드스팬이라도 제거 — 대화 단어(skip)만 보호(리뷰 #12)
+        if bad and not in_code_fence_line(full, i):   # v2.9: 펜스 안 코드 줄만 보존(산문 펜스·인라인 백틱은 제거)
             continue
         out.append(ch)
     return "".join(out)
@@ -116,6 +117,41 @@ CODE_ASK = re.compile(
 )
 
 
+CODE_HINT = re.compile(r"[=(){};\[\]<>#:]|^\s{2,}|\b(def|class|return|import|const|let|var|function|if|for|while|print|echo)\b")   # v2.9
+
+
+def code_like_line(line):
+    """v2.9: 코드처럼 보이는 줄인가 — ASCII 비율 60% 이상 또는 코드 기호/키워드 포함."""
+    s2 = line.strip()
+    if not s2:
+        return False
+    chars = [c for c in s2 if not c.isspace()]
+    if not chars:
+        return False
+    if sum(1 for c in chars if ord(c) < 128) / len(chars) >= 0.6:
+        return True
+    return bool(CODE_HINT.search(s2))
+
+
+def in_code_fence_line(text, pos):
+    """v2.9: 펜스 안 코드 같은 줄만 True — 마스킹 단계용(인라인 백틱은 면제하지 않음)."""
+    fence = False
+    i = 0
+    while i < pos:
+        if text.startswith("```", i):
+            fence = not fence
+            i += 3
+            continue
+        i += 1
+    if not fence:
+        return False
+    ls = text.rfind("\n", 0, pos) + 1
+    le = text.find("\n", pos)
+    if le < 0:
+        le = len(text)
+    return code_like_line(text[ls:le])
+
+
 def in_code_span(text, pos):
     """fenced code block(```)과 inline backtick(`)을 분리 추적 — JS/Bash 코드 안의 백틱이 펜스를 깨지 않게 한다."""
     fence = False
@@ -135,7 +171,15 @@ def in_code_span(text, pos):
             elif ch == "\n":
                 tick = False
         i += 1
-    return fence or tick
+    if tick:
+        return True
+    if not fence:
+        return False
+    ls = text.rfind("\n", 0, pos) + 1                 # v2.9: 펜스 안이라도 코드 같은 줄만 면제
+    le = text.find("\n", pos)
+    if le < 0:
+        le = len(text)
+    return code_like_line(text[ls:le])
 
 
 def code_identifiers(text):
@@ -436,6 +480,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if not self.path.startswith("/v1/chat/completions"):
+            if (os.environ.get("KG_FIM") == "1" and re.search(r"/completions?$", self.path.split("?")[0])
+                    and "/chat/" not in self.path):   # v2.9: FIM 클라이언트용 탈출구(필터 미적용)
+                return self._plain("POST", data)
             if re.search(r"/completions?$|/responses$|/completion$", self.path.split("?")[0]):   # v2.7: bypass paths
                 self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers(); return
             return self._plain("POST", data)

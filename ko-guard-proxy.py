@@ -4,6 +4,7 @@ v2: 엔진(lang_guard)이 한자·가나·키릴을 막는 뒤에서 영어 쓰�
   E1 한글 바로 뒤 붙은 영어(을Consumes) / E2 한글+공백 뒤 소문자 4자+ 단어(의 slightly) / E3 4자+ 단어가 한글에 바로 붙음(대소문자 무관, Such한·Similar하) / E4 영어 단어 뒤 말줄임표(자기수정 잔영, quebrada… 아니,)
   v2.3(12-09): E2 구두점 다리 — 닫는 괄호·마침표·쉼표 뒤(공백 건너 최대 6자) 한자 맥락의 소문자 영어 유출도 탐지(KG_EN_PUNCT=0으로 끔).
   v2.4(12-10): arab 규칙 — 한글 인접 무관 2자+ 아랍어 단어 유출 탐지(kind=arab). 12-10 사고: 한국어 답에 아랍어 문자 혼입(기존 BAD 정규식에 아랍어권 없음). 아랍어 질문·코드 요청엔 꺼짐(KG_ARAB=0).
+  v2.5(12-10): 괄호 조밀화 — 한자·가나는 괄호 안이라도 금지(괄호 스킵 제거). 12-10 스캔 실측: (国产)류 괄호 혼입이 스킵을 타고 통과. 키릴·태국은 괄호 스킵 유지(cyr_bad 인접 판독이 전담).
   제외: 백틱 안, 대문자 약어 6자 이하, 대화 메시지에 나온 단어, 기술 허용 목록. 도구(에이전트) 요청도 prose는 영어 필터(E1~E3)·도구 호출은 통과(KG_EN_TOOLS=0이면 도구 요청 제외). '영어/English' 언급 시 영어 규칙 끔.
 v2.2(12-09): cyr 규칙 — 한글과 인접(앞·뒤, 공백 건너뜀)한 2자+ 키릴 단어를 유출로 보고 되돌림. 제외: 코드블록·백틱, 괄호 인용, 대화 메시지에 나온 단어, INSIST번 고집, 코드·코딩 요청, 러시아어/키릴 질문. 도구 호출·reasoning은 계속 그대로 통과(KG_CYR=0이면 끔).
 - 사고(reasoning_content)·도구 호출은 그대로 통과.
@@ -31,19 +32,22 @@ ARB_ON = os.environ.get("KG_ARAB", "1") != "0"
 PLAN_N = int(os.environ.get("KG_PLAN", "16"))   # 글자 수(엔진은 토큰 8개) — 12-05 f2: 키릴 단어 하나(8자)로 필터 전체가 꺼져 이곳에서 누수
 BAN = os.environ.get("KG_BAN", "1") != "0"   # v3(12-05 02:25): 되돌린 영어 단어를 이어쓰기에서 suppress_tokens 로 막음(Radiance 로컬 패치 v7 필요)
 BAD = re.compile(r"[一-鿿㐀-䶿豈-﫿぀-ヿㇰ-ㇿЀ-ӿ฀-๿]")
+CJKP = re.compile(r"[一-鿿㐀-䶿豈-﫿぀-ヿㇰ-ㇿ]")   # v2.5: 괄호 안에도 금지(한자·가나)
 lock = threading.Lock()
 LOOP_RE = re.compile(r"([ -~]{2,10})\1{4,}")   # E5: ASCII 단위 5+연속 반복 + 이력 2+회 → 루프 절단
 LOOP_ON = os.environ.get("KG_LOOP", "1") != "0"
 
 
 def first_bad(sent, piece):
-    """piece 안에서 괄호 밖 금지 문자의 첫 위치(없으면 -1). 괄호 깊이는 sent 부터 이어서 센다."""
+    """piece 안에서 금지 문자의 첫 위치(없으면 -1). 괄호 깊이는 sent 부터 이어서 센다.
+    v2.5: 한자·가나는 괄호 안이라도 금지 — 12-10 스캔에서 (国产)류 괄호 혼입이 스킵을 타고 통과 확인.
+    키릴·태국은 괄호 스킵 유지(인접 판정 전담 규칙 존재)."""
     depth = sum(1 for ch in sent if ch in "(（") - sum(1 for ch in sent if ch in ")）")
     depth = max(0, depth)
     for i, ch in enumerate(piece):
         if ch in "(（": depth += 1
         elif ch in ")）": depth = max(0, depth - 1)
-        elif depth == 0 and BAD.match(ch): return i
+        elif BAD.match(ch) and (depth == 0 or CJKP.match(ch)): return i
     return -1
 
 
